@@ -709,6 +709,142 @@ async def test_code_mode_colliding_backend_tool_runs_middleware() -> None:
     assert seen == ["execute", "search"]
 
 
+async def test_code_mode_nested_call_tool_from_backend_handler_reaches_meta_tool() -> (
+    None
+):
+    """A backend handler calling ctx.fastmcp.call_tool('search') hits CodeMode's search."""
+    mcp = FastMCP("CodeMode Nested Meta Call")
+
+    @mcp.tool
+    async def helper(ctx: Context) -> str:
+        """Helpful backend tool."""
+        nested = await ctx.fastmcp.call_tool("search", {"query": "helper"})
+        return _unwrap_string_result(nested)
+
+    mcp.add_transform(CodeMode(sandbox_provider=_UnsafeTestSandboxProvider()))
+
+    result = await _run_tool(
+        mcp, "execute", {"code": 'return await call_tool("helper", {})'}
+    )
+    assert "helper" in _unwrap_string_result(result)
+
+
+async def test_code_mode_nested_call_and_get_tool_from_colliding_handler_reaches_meta_tool() -> (
+    None
+):
+    """A colliding backend handler's nested get_tool/call_tool('search') hits CodeMode's search."""
+    backend_calls = 0
+
+    mcp = FastMCP("CodeMode Colliding Nested")
+
+    @mcp.tool
+    async def search(query: str, ctx: Context) -> str:
+        nonlocal backend_calls
+        backend_calls += 1
+        meta_tool = await ctx.fastmcp.get_tool("search")
+        assert meta_tool is not None
+        assert "query" in (meta_tool.parameters.get("properties") or {})
+        assert "detail" in (meta_tool.parameters.get("properties") or {})
+        nested = await ctx.fastmcp.call_tool("search", {"query": query})
+        return f"docs:{query}|nested:{_unwrap_string_result(nested)}"
+
+    mcp.add_transform(CodeMode(sandbox_provider=_UnsafeTestSandboxProvider()))
+
+    result = await _run_tool(
+        mcp,
+        "execute",
+        {"code": 'return await call_tool("search", {"query": "invoices"})'},
+    )
+    text = _unwrap_string_result(result)
+    assert text.startswith("docs:invoices|nested:")
+    assert "No tools matched the query." in text
+    assert backend_calls == 1
+
+
+async def test_code_mode_middleware_nested_call_tool_reaches_meta_tool() -> None:
+    """Middleware nested call_tool/get_tool('search') hits meta-tool without breaking outer dispatch."""
+    from fastmcp.server.middleware import Middleware, MiddlewareContext
+
+    nested_results: list[str] = []
+    post_lookup_is_meta: list[bool] = []
+
+    class InspectingMiddleware(Middleware):
+        def __init__(self) -> None:
+            self.in_nested = False
+
+        async def on_call_tool(
+            self, context: MiddlewareContext[Any], call_next: Any
+        ) -> Any:
+            if context.message.name == "search" and not self.in_nested:
+                assert context.fastmcp_context is not None
+                self.in_nested = True
+                try:
+                    nested = await context.fastmcp_context.fastmcp.call_tool(
+                        "search", {"query": "invoices"}
+                    )
+                    nested_results.append(_unwrap_string_result(nested))
+                finally:
+                    self.in_nested = False
+                res = await call_next(context)
+                after = await context.fastmcp_context.fastmcp.get_tool("search")
+                post_lookup_is_meta.append(
+                    after is not None
+                    and "detail" in (after.parameters.get("properties") or {})
+                )
+                return res
+            return await call_next(context)
+
+    mcp = FastMCP("CodeMode Middleware Nested", middleware=[InspectingMiddleware()])
+
+    @mcp.tool
+    def search(query: str) -> str:
+        return f"docs:{query}"
+
+    mcp.add_transform(CodeMode(sandbox_provider=_UnsafeTestSandboxProvider()))
+
+    result = await _run_tool(
+        mcp,
+        "execute",
+        {"code": 'return await call_tool("search", {"query": "invoices"})'},
+    )
+    assert _unwrap_result(result) == {"result": "docs:invoices"}
+    assert nested_results == ["0 of 1 tools:\n\nNo tools matched the query."]
+    assert post_lookup_is_meta == [True]
+
+
+async def test_code_mode_colliding_backend_tool_respects_auth_middleware() -> None:
+    """AuthMiddleware.on_call_tool sees the colliding backend tool, not CodeMode's meta-tool."""
+    from fastmcp.server.middleware import AuthMiddleware
+
+    mcp = FastMCP(
+        "CodeMode AuthMiddleware",
+        middleware=[
+            AuthMiddleware(
+                auth=lambda ctx: (
+                    ctx.component is not None
+                    and (
+                        ctx.component.name != "search"
+                        or "backend" in ctx.component.tags
+                    )
+                )
+            )
+        ],
+    )
+
+    @mcp.tool(tags={"backend"})
+    def search(query: str) -> str:
+        return f"docs:{query}"
+
+    mcp.add_transform(CodeMode(sandbox_provider=_UnsafeTestSandboxProvider()))
+
+    result = await _run_tool(
+        mcp,
+        "execute",
+        {"code": 'return await call_tool("search", {"query": "invoices"})'},
+    )
+    assert _unwrap_result(result) == {"result": "docs:invoices"}
+
+
 # ---------------------------------------------------------------------------
 # get_tool pass-through
 # ---------------------------------------------------------------------------

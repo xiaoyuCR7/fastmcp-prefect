@@ -86,7 +86,12 @@ from fastmcp.resources.template import ResourceTemplate
 from fastmcp.server.auth import AuthCheck, AuthContext, AuthProvider, run_auth_checks
 from fastmcp.server.caching import build_cache_hints
 from fastmcp.server.completions import CompletionHandler
-from fastmcp.server.dependencies import _dispatching_tool_call
+from fastmcp.server.dependencies import (
+    _claim_tool_lookup_bypass,
+    _dispatching_tool_call,
+    _finish_tool_lookup_bypass,
+    _suspend_tool_lookup_bypass,
+)
 from fastmcp.server.extensions import _extension_tool_call_scope
 from fastmcp.server.lifespan import Lifespan
 from fastmcp.server.low_level import LowLevelServer
@@ -1669,7 +1674,11 @@ class FastMCP(
                 # the whole thing (so it observes every call), and the
                 # interceptors sit between it and the tool body (so each is the
                 # last gate before execution).
-                with _dispatching_tool_call(), _extension_tool_call_scope(self):
+                with (
+                    _dispatching_tool_call(),
+                    _claim_tool_lookup_bypass(),
+                    _extension_tool_call_scope(self),
+                ):
                     dispatched = await self._dispatch_component_middleware(
                         context=mw_context,
                         call_next=self._compose_tool_call_interceptors(
@@ -1710,7 +1719,9 @@ class FastMCP(
                     raise NotFoundError(f"Unknown tool: {name!r}")
                 span.set_attributes(tool.get_span_attributes())
                 try:
-                    result = await tool._run(arguments or {})
+                    with _suspend_tool_lookup_bypass():
+                        result = await tool._run(arguments or {})
+                    _finish_tool_lookup_bypass()
                     return tool._apply_result_transforms(result)
                 except ValidationError as e:
                     cause = e.__cause__

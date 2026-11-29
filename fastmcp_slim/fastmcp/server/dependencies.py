@@ -299,6 +299,77 @@ def _is_client_tool_call() -> bool:
     return _client_dispatch.get()
 
 
+@dataclass
+class _ToolLookupBypass:
+    """One ``call_tool`` transform bypass, active only while resolving its target."""
+
+    transform_id: int
+    tool_name: str
+    claimed: bool = False
+    resolved: bool = False
+
+
+_pending_tool_lookup_bypass: ContextVar[_ToolLookupBypass | None] = ContextVar(
+    "fastmcp_pending_tool_lookup_bypass", default=None
+)
+_active_tool_lookup_bypass: ContextVar[_ToolLookupBypass | None] = ContextVar(
+    "fastmcp_active_tool_lookup_bypass", default=None
+)
+
+
+@contextmanager
+def _bypass_tool_lookup(
+    transform_id: int, tool_name: str
+) -> Generator[None, None, None]:
+    token = _pending_tool_lookup_bypass.set(
+        _ToolLookupBypass(transform_id=transform_id, tool_name=tool_name)
+    )
+    try:
+        yield
+    finally:
+        _pending_tool_lookup_bypass.reset(token)
+
+
+@contextmanager
+def _claim_tool_lookup_bypass() -> Generator[None, None, None]:
+    pending = _pending_tool_lookup_bypass.get()
+    if pending is not None and not pending.claimed:
+        pending.claimed = True
+        active: _ToolLookupBypass | None = pending
+    else:
+        active = None
+    token = _active_tool_lookup_bypass.set(active)
+    try:
+        yield
+    finally:
+        _active_tool_lookup_bypass.reset(token)
+
+
+@contextmanager
+def _suspend_tool_lookup_bypass() -> Generator[None, None, None]:
+    token = _active_tool_lookup_bypass.set(None)
+    try:
+        yield
+    finally:
+        _active_tool_lookup_bypass.reset(token)
+
+
+def _finish_tool_lookup_bypass() -> None:
+    active = _active_tool_lookup_bypass.get()
+    if active is not None:
+        active.resolved = True
+
+
+def _is_tool_lookup_bypassed(transform_id: int, tool_name: str) -> bool:
+    active = _active_tool_lookup_bypass.get()
+    return (
+        active is not None
+        and not active.resolved
+        and active.transform_id == transform_id
+        and active.tool_name == tool_name
+    )
+
+
 # --- Docket availability check ---
 
 _DOCKET_AVAILABLE: bool | None = None
